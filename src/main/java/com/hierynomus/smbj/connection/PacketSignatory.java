@@ -22,12 +22,14 @@ import static com.hierynomus.mssmb2.SMB2PacketHeader.SIGNATURE_SIZE;
 import static com.hierynomus.mssmb2.SMB2PacketHeader.STRUCTURE_SIZE;
 
 import java.util.Arrays;
+import java.util.List;
 
 import javax.crypto.SecretKey;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.hierynomus.mssmb2.SMB2CompoundedPacket;
 import com.hierynomus.mssmb2.SMB2Packet;
 import com.hierynomus.mssmb2.SMB2PacketData;
 import com.hierynomus.mssmb2.SMB2PacketHeader;
@@ -49,6 +51,9 @@ public class PacketSignatory implements Signatory {
     @Override
     public SMB2Packet sign(SMB2Packet packet, SecretKey secretKey) {
         if (secretKey != null) {
+            if (packet.getPacket() instanceof SMB2CompoundedPacket) {
+                return new SignedCompoundedPacketWrapper((SMB2CompoundedPacket) packet.getPacket(), secretKey);
+            }
             return new SignedPacketWrapper(packet, secretKey);
         } else {
             logger.debug("Not wrapping {} as signed, as no key is set.", packet.getHeader().getMessage());
@@ -62,9 +67,13 @@ public class PacketSignatory implements Signatory {
         try {
             SMBBuffer buffer = packet.getDataBuffer();
             Mac mac = getMac(secretKey, securityProvider);
-            mac.update(buffer.array(), packet.getHeader().getHeaderStartPosition(), SIGNATURE_OFFSET);
+            // Note: for packets that are part of a compounded chain, the header is not necessarily at the
+            // start of the buffer, so all offsets are relative to the header start position.
+            int headerStartPosition = packet.getHeader().getHeaderStartPosition();
+            mac.update(buffer.array(), headerStartPosition, SIGNATURE_OFFSET);
             mac.update(EMPTY_SIGNATURE);
-            mac.update(buffer.array(), STRUCTURE_SIZE, packet.getHeader().getMessageEndPosition() - STRUCTURE_SIZE);
+            mac.update(buffer.array(), headerStartPosition + STRUCTURE_SIZE,
+                    packet.getHeader().getMessageEndPosition() - headerStartPosition - STRUCTURE_SIZE);
             byte[] signature = mac.doFinal();
             byte[] receivedSignature = packet.getHeader().getSignature();
             for (int i = 0; i < SIGNATURE_SIZE; i++) {
@@ -178,6 +187,89 @@ public class PacketSignatory implements Signatory {
         @Override
         public SMB2Packet getPacket() {
             return wrappedPacket.getPacket();
+        }
+    }
+
+    /**
+     * Wrapper that signs a compounded chain of requests.
+     * <p>
+     * [MS-SMB2] 3.1.4.1 Signing An Outgoing Message: the signature is computed over the entire message.
+     * If the message is part of a compounded chain, any padding at the end of the message MUST be used
+     * in the hash computation. Each message in the chain is therefore signed individually, over its own
+     * bytes (header, body and trailing padding), with its own signature field zeroed out.
+     */
+    public class SignedCompoundedPacketWrapper extends SMB2Packet {
+        private final SMB2CompoundedPacket compoundedPacket;
+        private final SecretKey secretKey;
+
+        SignedCompoundedPacketWrapper(SMB2CompoundedPacket compoundedPacket, SecretKey secretKey) {
+            this.compoundedPacket = compoundedPacket;
+            this.secretKey = secretKey;
+        }
+
+        @Override
+        public void write(SMBBuffer buffer) {
+            for (SMB2Packet packet : compoundedPacket.getPackets()) {
+                packet.getHeader().setFlag(SMB2_FLAGS_SIGNED);
+            }
+            // Write the whole chain (with NextCommand offsets and alignment padding) to the buffer.
+            compoundedPacket.write(buffer);
+
+            byte[] data = buffer.array();
+            List<SMB2Packet> packets = compoundedPacket.getPackets();
+            for (int i = 0; i < packets.size(); i++) {
+                SMB2Packet packet = packets.get(i);
+                int start = packet.getHeader().getHeaderStartPosition();
+                // The signed range of a message in the chain ends at the start of the next header (so it
+                // includes the alignment padding), or at the end of the chain for the last message.
+                int end = (i + 1 < packets.size())
+                        ? packets.get(i + 1).getHeader().getHeaderStartPosition()
+                        : buffer.wpos();
+                try {
+                    Mac mac = getMac(secretKey, securityProvider);
+                    mac.update(data, start, SIGNATURE_OFFSET);
+                    mac.update(EMPTY_SIGNATURE);
+                    mac.update(data, start + STRUCTURE_SIZE, end - start - STRUCTURE_SIZE);
+                    byte[] signature = mac.doFinal();
+                    System.arraycopy(signature, 0, data, start + SIGNATURE_OFFSET, SIGNATURE_SIZE);
+                } catch (SecurityException e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+        }
+
+        @Override
+        public SMB2PacketHeader getHeader() {
+            return compoundedPacket.getHeader();
+        }
+
+        @Override
+        public long getSequenceNumber() {
+            return compoundedPacket.getSequenceNumber();
+        }
+
+        @Override
+        public int getMaxPayloadSize() {
+            return compoundedPacket.getMaxPayloadSize();
+        }
+
+        @Override
+        public int getStructureSize() {
+            return SMB2PacketHeader.STRUCTURE_SIZE;
+        }
+
+        @Override
+        public String toString() {
+            return "SignedCompounded(" + compoundedPacket.toString() + ")";
+        }
+
+        /**
+         * Return the compounded packet, so it can be unwrapped by e.g. {@link Connection#sendCompounded}.
+         * @return the compounded packet
+         */
+        @Override
+        public SMB2Packet getPacket() {
+            return compoundedPacket;
         }
     }
 }

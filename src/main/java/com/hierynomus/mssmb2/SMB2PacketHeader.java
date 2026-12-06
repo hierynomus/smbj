@@ -30,6 +30,7 @@ import java.util.Arrays;
 public class SMB2PacketHeader implements SMBHeader {
     public static final byte[] EMPTY_SIGNATURE = {0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0};
     public static final int STRUCTURE_SIZE = 64;
+    public static final int NEXT_COMMAND_OFFSET = 20; // Byte offset of the NextCommand field within the header.
     public static final int SIGNATURE_OFFSET = 48;
     public static final int SIGNATURE_SIZE = 16;
     private static final byte[] PROTOCOL_ID = {(byte) 0xFE, 'S', 'M', 'B'};
@@ -45,7 +46,7 @@ public class SMB2PacketHeader implements SMBHeader {
     private long treeId;
     private long statusCode;
     private long flags;
-    private int nextCommandOffset; // TODO Message Compounding
+    private int nextCommandOffset;
     private byte[] signature;
     // We need to keep track of where the header is in the buffer, for both signature verification as well as compounding.
     private int headerStartPosition;

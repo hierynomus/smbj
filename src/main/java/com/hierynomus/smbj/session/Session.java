@@ -21,6 +21,7 @@ import com.hierynomus.mssmb2.messages.SMB2CreateRequest;
 import com.hierynomus.mssmb2.messages.SMB2Logoff;
 import com.hierynomus.mssmb2.messages.SMB2TreeConnectRequest;
 import com.hierynomus.mssmb2.messages.SMB2TreeConnectResponse;
+import com.hierynomus.protocol.commons.concurrent.AFuture;
 import com.hierynomus.protocol.commons.concurrent.Futures;
 import com.hierynomus.protocol.transport.TransportException;
 import com.hierynomus.smbj.SmbConfig;
@@ -43,6 +44,7 @@ import org.slf4j.LoggerFactory;
 import javax.crypto.SecretKey;
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -301,6 +303,29 @@ public class Session implements AutoCloseable {
         }
 
         return connection.send(signatory.sign(packet, signingKey));
+    }
+
+    /**
+     * Send a compounded chain of requests ([MS-SMB2] 3.2.4.1.4 Sending Compounded Requests). The chain is
+     * serialized into a single message and sent as a single submission to the underlying transport. The
+     * chain is signed or encrypted as a whole, depending on the session's flags.
+     *
+     * @param packet the compounded packet to send
+     * @param <T> the expected response type of the individual requests
+     * @return a list of futures, one per request in the chain, in send order
+     * @throws TransportException
+     */
+    public <T extends SMB2Packet> List<AFuture<T>> send(SMB2CompoundedPacket packet) throws TransportException {
+        SecretKey signingKey = getSigningKey(packet.getHeader(), true);
+        if (sessionContext.isSigningRequired() && signingKey == null) {
+            throw new TransportException("Message signing is required, but no signing key is negotiated");
+        }
+
+        if (shouldEncryptData()) {
+            return connection.sendCompounded(encryptor.encrypt(packet, sessionContext.getEncryptionKey()));
+        }
+
+        return connection.sendCompounded(signatory.sign(packet, signingKey));
     }
 
     public <T extends SMB2Packet> T processSendResponse(SMB2CreateRequest packet) throws TransportException {

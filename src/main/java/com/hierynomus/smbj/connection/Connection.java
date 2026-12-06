@@ -21,6 +21,8 @@ import static java.lang.String.format;
 import java.io.Closeable;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -30,6 +32,7 @@ import com.hierynomus.mssmb.SMB1PacketFactory;
 import com.hierynomus.mssmb2.*;
 import com.hierynomus.mssmb2.messages.SMB2Cancel;
 import com.hierynomus.protocol.commons.buffer.Buffer;
+import com.hierynomus.protocol.commons.concurrent.AFuture;
 import com.hierynomus.protocol.commons.concurrent.CancellableFuture;
 import com.hierynomus.protocol.commons.concurrent.Futures;
 import com.hierynomus.protocol.transport.PacketFactory;
@@ -218,6 +221,9 @@ public class Connection extends Pooled<Connection> implements Closeable, PacketR
      * @throws TransportException When a transport level error occurred
      */
     public <T extends SMB2Packet> Future<T> send(SMB2Packet packet) throws TransportException {
+        if (packet.getPacket() instanceof SMB2CompoundedPacket) {
+            throw new IllegalArgumentException("Cannot send an SMB2CompoundedPacket with send(), use sendCompounded() instead");
+        }
         Future<T> f = null;
         if (!(packet.getPacket() instanceof SMB2Cancel)) {
             // Need to lock around the sequence window calls to ensure no credits get stolen by another thread
@@ -249,6 +255,58 @@ public class Connection extends Pooled<Connection> implements Closeable, PacketR
 
     <T extends SMB2Packet> T sendAndReceive(SMB2Packet packet) throws TransportException {
         return Futures.get(this.<T>send(packet), config.getTransactTimeout(), TimeUnit.MILLISECONDS, TransportException.Wrapper);
+    }
+
+    /**
+     * Send a compounded chain of requests ([MS-SMB2] 3.2.4.1.4 Sending Compounded Requests): all requests
+     * are serialized into a single message (chained via the NextCommand field of the SMB2 header) and sent
+     * as a single submission to the underlying transport.
+     * <p>
+     * Each request in the chain gets its own MessageId and is registered as an outstanding request, so the
+     * responses can be routed back to the caller, even when the server sends the responses separately or
+     * in a different order. The returned futures complete in the order of the requests in the chain.
+     *
+     * @param packet the (possibly signed or encrypted) {@link SMB2CompoundedPacket} to send
+     * @param <T> the expected response type of the individual requests
+     * @return a list of futures, one per request in the chain, in send order
+     * @throws TransportException When a transport level error occurred
+     */
+    @SuppressWarnings("unchecked")
+    public <T extends SMB2Packet> List<AFuture<T>> sendCompounded(SMB2Packet packet) throws TransportException {
+        if (!(packet.getPacket() instanceof SMB2CompoundedPacket)) {
+            throw new IllegalArgumentException("Packet " + packet + " is not an SMB2CompoundedPacket");
+        }
+        SMB2CompoundedPacket compoundedPacket = (SMB2CompoundedPacket) packet.getPacket();
+        List<AFuture<T>> futures = new ArrayList<>();
+        // Need to lock around the sequence window calls to ensure no credits get stolen by another thread
+        lock.lock();
+        try {
+            for (SMB2Packet subPacket : compoundedPacket.getPackets()) {
+                if (subPacket.getPacket() instanceof SMB2Cancel) {
+                    throw new IllegalArgumentException("SMB2 CANCEL requests cannot be part of a compounded chain");
+                }
+                int availableCredits = sequenceWindow.available();
+                int grantCredits = calculateGrantedCredits(subPacket, availableCredits);
+                if (availableCredits == 0) {
+                    logger.warn(
+                        "There are no credits left to send {}, will block until there are more credits available.",
+                        subPacket.getHeader().getMessage());
+                }
+                long[] messageIds = sequenceWindow.get(grantCredits);
+                subPacket.getHeader().setMessageId(messageIds[0]);
+                subPacket.getHeader().setCreditRequest(Math.max(SequenceWindow.PREFERRED_MINIMUM_CREDITS - availableCredits - grantCredits,
+                        grantCredits));
+                logger.debug("Granted {} (out of {}) credits to {}", grantCredits, availableCredits, subPacket);
+
+                Request request = new Request(subPacket.getPacket(), subPacket.getHeader().getMessageId(), UUID.randomUUID());
+                outstandingRequests.registerOutstanding(request);
+                futures.add(request.getFuture(new CancelRequest(request, subPacket.getHeader().getSessionId())));
+            }
+        } finally {
+            lock.unlock();
+        }
+        transport.write(packet);
+        return futures;
     }
 
     private int calculateGrantedCredits(final SMB2Packet packet, final int availableCredits) {
