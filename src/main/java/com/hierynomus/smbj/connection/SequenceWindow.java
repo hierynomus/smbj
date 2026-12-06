@@ -71,6 +71,17 @@ public class SequenceWindow {
         available.release(credits);
     }
 
+    /**
+     * Return credits that were previously consumed by {@link #get(int)}, without the request(s) they
+     * were granted to having been sent, for example because sending failed. The message sequence
+     * numbers that were handed out cannot be reused and are lost.
+     *
+     * @param credits the number of credits to hand back to the window
+     */
+    void returnCredits(int credits) {
+        available.release(credits);
+    }
+
     private long[] range(long start, long stop) {
         int l = (int) (stop - start);
         long[] result = new long[l];

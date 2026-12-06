@@ -266,13 +266,15 @@ public class Connection extends Pooled<Connection> implements Closeable, PacketR
      * responses can be routed back to the caller, even when the server sends the responses separately or
      * in a different order. The returned list contains one future per request in the chain, in send order;
      * note that the futures themselves complete as the responses arrive, which may be in any order.
+     * <p>
+     * The CreditRequest for the whole chain ([MS-SMB2] 3.2.4.1.2) is set on the first message only; the
+     * remaining messages carry a CreditRequest of 0.
      *
      * @param packet the (possibly signed or encrypted) {@link SMB2CompoundedPacket} to send
      * @param <T> the expected response type of the individual requests
      * @return a list of futures, one per request in the chain, in send order
      * @throws TransportException When a transport level error occurred
      */
-    @SuppressWarnings("unchecked")
     public <T extends SMB2Packet> List<AFuture<T>> sendCompounded(SMB2Packet packet) throws TransportException {
         if (!(packet.getPacket() instanceof SMB2CompoundedPacket)) {
             throw new IllegalArgumentException("Packet " + packet + " is not an SMB2CompoundedPacket");
@@ -286,10 +288,14 @@ public class Connection extends Pooled<Connection> implements Closeable, PacketR
         }
         List<Request> registeredRequests = new ArrayList<>();
         List<AFuture<T>> futures = new ArrayList<>();
+        int totalGrantCredits = 0;
         try {
             // Need to lock around the sequence window calls to ensure no credits get stolen by another thread
             lock.lock();
             try {
+                // The credit request for the chain is based on the credits available before the chain
+                // consumed any, so the pool is asked to be refilled once, not once per message.
+                int availableCreditsBeforeChain = sequenceWindow.available();
                 for (SMB2Packet subPacket : compoundedPacket.getPackets()) {
                     int availableCredits = sequenceWindow.available();
                     int grantCredits = calculateGrantedCredits(subPacket, availableCredits);
@@ -299,9 +305,11 @@ public class Connection extends Pooled<Connection> implements Closeable, PacketR
                             subPacket.getHeader().getMessage());
                     }
                     long[] messageIds = sequenceWindow.get(grantCredits);
+                    totalGrantCredits += grantCredits;
                     subPacket.getHeader().setMessageId(messageIds[0]);
-                    subPacket.getHeader().setCreditRequest(Math.max(SequenceWindow.PREFERRED_MINIMUM_CREDITS - availableCredits - grantCredits,
-                            grantCredits));
+                    // The CreditRequest for the whole chain is set on the first message below; clear it on
+                    // all messages, so reused packets do not carry a stale value.
+                    subPacket.getHeader().setCreditRequest(0);
                     logger.debug("Granted {} (out of {}) credits to {}", grantCredits, availableCredits, subPacket);
 
                     Request request = new Request(subPacket.getPacket(), subPacket.getHeader().getMessageId(), UUID.randomUUID());
@@ -309,15 +317,27 @@ public class Connection extends Pooled<Connection> implements Closeable, PacketR
                     registeredRequests.add(request);
                     futures.add(request.getFuture(new CancelRequest(request, subPacket.getHeader().getSessionId())));
                 }
+                // [MS-SMB2] 3.2.4.1.2: the chain is sent as a single request, so it asks for the credits
+                // to maintain the preferred minimum once, in the first message. The server MAY grant
+                // credits on each response in the chain, but a single request suffices.
+                compoundedPacket.getPackets().get(0).getHeader().setCreditRequest(
+                    Math.max(SequenceWindow.PREFERRED_MINIMUM_CREDITS - availableCreditsBeforeChain - totalGrantCredits,
+                        totalGrantCredits));
             } finally {
                 lock.unlock();
             }
             transport.write(packet);
         } catch (RuntimeException | TransportException e) {
-            // The chain was (partially) registered but never sent; unregister the requests so their
-            // futures don't dangle until they time out.
+            // The chain was (partially) registered but never sent; unregister the requests and fail
+            // their futures, so they don't dangle until they time out.
             for (Request request : registeredRequests) {
                 outstandingRequests.unregister(request);
+                request.getPromise().deliverError(e);
+            }
+            // The server will not return the credits for a chain that was never sent, so hand them back
+            // to the sequence window. The consumed message ids cannot be reused and are lost.
+            if (totalGrantCredits > 0) {
+                sequenceWindow.returnCredits(totalGrantCredits);
             }
             throw e;
         }
