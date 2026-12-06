@@ -264,7 +264,8 @@ public class Connection extends Pooled<Connection> implements Closeable, PacketR
      * <p>
      * Each request in the chain gets its own MessageId and is registered as an outstanding request, so the
      * responses can be routed back to the caller, even when the server sends the responses separately or
-     * in a different order. The returned futures complete in the order of the requests in the chain.
+     * in a different order. The returned list contains one future per request in the chain, in send order;
+     * note that the futures themselves complete as the responses arrive, which may be in any order.
      *
      * @param packet the (possibly signed or encrypted) {@link SMB2CompoundedPacket} to send
      * @param <T> the expected response type of the individual requests
@@ -277,35 +278,49 @@ public class Connection extends Pooled<Connection> implements Closeable, PacketR
             throw new IllegalArgumentException("Packet " + packet + " is not an SMB2CompoundedPacket");
         }
         SMB2CompoundedPacket compoundedPacket = (SMB2CompoundedPacket) packet.getPacket();
-        List<AFuture<T>> futures = new ArrayList<>();
-        // Need to lock around the sequence window calls to ensure no credits get stolen by another thread
-        lock.lock();
-        try {
-            for (SMB2Packet subPacket : compoundedPacket.getPackets()) {
-                if (subPacket.getPacket() instanceof SMB2Cancel) {
-                    throw new IllegalArgumentException("SMB2 CANCEL requests cannot be part of a compounded chain");
-                }
-                int availableCredits = sequenceWindow.available();
-                int grantCredits = calculateGrantedCredits(subPacket, availableCredits);
-                if (availableCredits == 0) {
-                    logger.warn(
-                        "There are no credits left to send {}, will block until there are more credits available.",
-                        subPacket.getHeader().getMessage());
-                }
-                long[] messageIds = sequenceWindow.get(grantCredits);
-                subPacket.getHeader().setMessageId(messageIds[0]);
-                subPacket.getHeader().setCreditRequest(Math.max(SequenceWindow.PREFERRED_MINIMUM_CREDITS - availableCredits - grantCredits,
-                        grantCredits));
-                logger.debug("Granted {} (out of {}) credits to {}", grantCredits, availableCredits, subPacket);
-
-                Request request = new Request(subPacket.getPacket(), subPacket.getHeader().getMessageId(), UUID.randomUUID());
-                outstandingRequests.registerOutstanding(request);
-                futures.add(request.getFuture(new CancelRequest(request, subPacket.getHeader().getSessionId())));
+        // Validate the whole chain up front, so no requests are registered before a validation error is raised.
+        for (SMB2Packet subPacket : compoundedPacket.getPackets()) {
+            if (subPacket.getPacket() instanceof SMB2Cancel) {
+                throw new IllegalArgumentException("SMB2 CANCEL requests cannot be part of a compounded chain");
             }
-        } finally {
-            lock.unlock();
         }
-        transport.write(packet);
+        List<Request> registeredRequests = new ArrayList<>();
+        List<AFuture<T>> futures = new ArrayList<>();
+        try {
+            // Need to lock around the sequence window calls to ensure no credits get stolen by another thread
+            lock.lock();
+            try {
+                for (SMB2Packet subPacket : compoundedPacket.getPackets()) {
+                    int availableCredits = sequenceWindow.available();
+                    int grantCredits = calculateGrantedCredits(subPacket, availableCredits);
+                    if (availableCredits == 0) {
+                        logger.warn(
+                            "There are no credits left to send {}, will block until there are more credits available.",
+                            subPacket.getHeader().getMessage());
+                    }
+                    long[] messageIds = sequenceWindow.get(grantCredits);
+                    subPacket.getHeader().setMessageId(messageIds[0]);
+                    subPacket.getHeader().setCreditRequest(Math.max(SequenceWindow.PREFERRED_MINIMUM_CREDITS - availableCredits - grantCredits,
+                            grantCredits));
+                    logger.debug("Granted {} (out of {}) credits to {}", grantCredits, availableCredits, subPacket);
+
+                    Request request = new Request(subPacket.getPacket(), subPacket.getHeader().getMessageId(), UUID.randomUUID());
+                    outstandingRequests.registerOutstanding(request);
+                    registeredRequests.add(request);
+                    futures.add(request.getFuture(new CancelRequest(request, subPacket.getHeader().getSessionId())));
+                }
+            } finally {
+                lock.unlock();
+            }
+            transport.write(packet);
+        } catch (RuntimeException | TransportException e) {
+            // The chain was (partially) registered but never sent; unregister the requests so their
+            // futures don't dangle until they time out.
+            for (Request request : registeredRequests) {
+                outstandingRequests.unregister(request);
+            }
+            throw e;
+        }
         return futures;
     }
 

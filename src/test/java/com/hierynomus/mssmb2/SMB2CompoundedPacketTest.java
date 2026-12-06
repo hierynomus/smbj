@@ -142,6 +142,21 @@ public class SMB2CompoundedPacketTest {
     }
 
     @Test
+    public void shouldClearStaleRelatedOperationsFlagsOnReusedPackets() {
+        SMB2Packet first = new StubPacket(1);
+        SMB2Packet second = new StubPacket(1);
+        // Simulate reuse of packets that were part of a previous related-operations chain.
+        first.getHeader().setFlag(SMB2_FLAGS_RELATED_OPERATIONS);
+        second.getHeader().setFlag(SMB2_FLAGS_RELATED_OPERATIONS);
+
+        SMB2CompoundedPacket unrelated = new SMB2CompoundedPacket(Arrays.asList(first, second));
+        assertFalse(unrelated.getPackets().get(0).getHeader().isFlagSet(SMB2_FLAGS_RELATED_OPERATIONS),
+            "the first packet of an unrelated chain must not carry the flag");
+        assertFalse(unrelated.getPackets().get(1).getHeader().isFlagSet(SMB2_FLAGS_RELATED_OPERATIONS),
+            "stale flags from a previous chain should be cleared");
+    }
+
+    @Test
     public void shouldRejectPacketsFromDifferentSessions() {
         SMB2Packet first = new StubPacket(1);
         SMB2Packet otherSession = new StubPacket(1, 0x5678);
@@ -163,6 +178,7 @@ public class SMB2CompoundedPacketTest {
         SMB2CompoundedPacket compounded = new SMB2CompoundedPacket(Arrays.asList(first, second));
         assertEquals(first.getHeader(), compounded.getHeader());
         assertEquals(first.getMaxPayloadSize() + second.getMaxPayloadSize(), compounded.getMaxPayloadSize());
+        assertEquals(SMB2PacketHeader.STRUCTURE_SIZE, compounded.getStructureSize());
         assertSame(compounded, compounded.getPacket());
     }
 }

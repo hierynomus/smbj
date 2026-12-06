@@ -79,6 +79,23 @@ public class OutstandingRequests {
         }
     }
 
+    /**
+     * Unregister a request that was previously registered via {@link #registerOutstanding(Request)},
+     * for example because the request was never actually sent. If the response for the request has
+     * already been received and removed from the lookup, this is a no-op.
+     *
+     * @param request the request to unregister
+     */
+    void unregister(Request request) {
+        lock.writeLock().lock();
+        try {
+            lookup.remove(request.getMessageId(), request);
+            cancelLookup.remove(request.getCancelId(), request);
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
     void handleError(Throwable t) {
         lock.writeLock().lock();
         try {

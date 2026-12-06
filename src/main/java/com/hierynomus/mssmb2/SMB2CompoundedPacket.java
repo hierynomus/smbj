@@ -61,6 +61,8 @@ public class SMB2CompoundedPacket extends SMB2Packet {
      * @param relatedOperations Whether the requests in the chain are related operations ([MS-SMB2]
      *                         3.2.4.1.4 Compounding Related Requests). When {@code true}, the
      *                         SMB2_FLAGS_RELATED_OPERATIONS flag is set on all packets except the first.
+     *                         The flag is always cleared on all packets first, so reusing packets does
+     *                         not leave stale flags behind.
      * @throws IllegalArgumentException If the packet list is empty, or the packets do not all belong
      *                                  to the same session.
      */
@@ -78,6 +80,11 @@ public class SMB2CompoundedPacket extends SMB2Packet {
         }
         this.packets = Collections.unmodifiableList(new ArrayList<>(packets));
         this.relatedOperations = relatedOperations;
+        long relatedOperationsFlag = SMB2_FLAGS_RELATED_OPERATIONS.getValue();
+        for (SMB2Packet packet : this.packets) {
+            // Start from a clean slate, so reusing packets does not leave stale flags behind.
+            packet.getHeader().setFlags(packet.getHeader().getFlags() & ~relatedOperationsFlag);
+        }
         if (relatedOperations) {
             for (int i = 1; i < this.packets.size(); i++) {
                 this.packets.get(i).getHeader().setFlag(SMB2_FLAGS_RELATED_OPERATIONS);
@@ -154,6 +161,11 @@ public class SMB2CompoundedPacket extends SMB2Packet {
         data[position + 1] = (byte) (nextCommandOffset >>> 8);
         data[position + 2] = (byte) (nextCommandOffset >>> 16);
         data[position + 3] = (byte) (nextCommandOffset >>> 24);
+    }
+
+    @Override
+    public int getStructureSize() {
+        return SMB2PacketHeader.STRUCTURE_SIZE;
     }
 
     @Override
