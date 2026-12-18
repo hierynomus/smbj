@@ -16,8 +16,7 @@
 package com.hierynomus.ntlm.functions;
 
 import java.util.Random;
-
-import org.bouncycastle.util.Arrays;
+import java.util.Arrays;
 
 import com.hierynomus.ntlm.messages.NtlmChallenge;
 import com.hierynomus.ntlm.messages.TargetInfo;
