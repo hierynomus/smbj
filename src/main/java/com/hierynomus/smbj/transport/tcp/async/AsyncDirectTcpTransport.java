@@ -32,7 +32,6 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.AsynchronousChannelGroup;
 import java.nio.channels.AsynchronousSocketChannel;
-import java.nio.channels.ClosedChannelException;
 import java.nio.channels.CompletionHandler;
 import java.util.Queue;
 import java.util.concurrent.*;
@@ -75,8 +74,11 @@ public class AsyncDirectTcpTransport<D extends PacketData<?>, P extends Packet<?
         writeOrEnqueue(bufferToSend);
     }
 
-    private void writeOrEnqueue(ByteBuffer buffer) {
+    private void writeOrEnqueue(ByteBuffer buffer) throws TransportException {
         synchronized (this) {
+            if (!isConnected()) {
+                throw new TransportException("Transport is not connected");
+            }
             writeQueue.add(buffer);
             if (!writingNow.getAndSet(true)) {
                 startAsyncWrite();
@@ -116,9 +118,15 @@ public class AsyncDirectTcpTransport<D extends PacketData<?>, P extends Packet<?
         this.soTimeout = soTimeout;
     }
 
+    /**
+     * Must be called while holding the lock. This also runs on the threads of the channel group,
+     * where an exception would end the thread, so it does not throw: if the transport is no
+     * longer connected, the queued writes are dropped.
+     */
     private void startAsyncWrite() {
         if (!isConnected()) {
-            throw new IllegalStateException("Transport is not connected");
+            dropQueuedWrites();
+            return;
         }
         ByteBuffer toSend = writeQueue.peek();
         socketChannel.write(toSend, soTimeout, TimeUnit.MILLISECONDS, null, new CompletionHandler<Integer, Object>() {
@@ -131,11 +139,13 @@ public class AsyncDirectTcpTransport<D extends PacketData<?>, P extends Packet<?
 
             @Override
             public void failed(Throwable exc, Object attachment) {
+                // A failed write leaves the stream of packets broken: part of a packet may have been
+                // sent, and after a timeout the channel refuses any further write. So the transport
+                // is no longer connected, and nothing is written again.
                 try {
-                    if (exc instanceof ClosedChannelException) {
-                        connected.set(false);
-                    } else {
-                        startNextWriteIfWaiting();
+                    connected.set(false);
+                    synchronized (AsyncDirectTcpTransport.this) {
+                        dropQueuedWrites();
                     }
                 } finally {
                     handlers.getReceiver().handleError(exc);
@@ -156,6 +166,12 @@ public class AsyncDirectTcpTransport<D extends PacketData<?>, P extends Packet<?
                 }
             }
         });
+    }
+
+    // Must be called while holding the lock
+    private void dropQueuedWrites() {
+        writeQueue.clear();
+        writingNow.set(false);
     }
 
     private ByteBuffer prepareBufferToSend(P packet) {
