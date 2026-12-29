@@ -10,7 +10,7 @@ image:https://github.com/hierynomus/smbj/actions/workflows/gradle.yml/badge.svg[
 image:https://app.codacy.com/project/badge/Grade/cf3df44c64c84035b58b054b4e219c24["Codacy Grade", link="https://app.codecov.io/gh/hierynomus/smbj"]
 image:https://codecov.io/gh/hierynomus/smbj/branch/master/graph/badge.svg["codecov", link="https://codecov.io/gh/hierynomus/smbj"]
 image:http://www.javadoc.io/badge/com.hierynomus/smbj.svg?color=blue["JavaDocs", link="http://www.javadoc.io/doc/com.hierynomus/smbj"]
-image:https://maven-badges.herokuapp.com/maven-central/com.hierynomus/smbj/badge.svg["Maven Central",link="https://maven-badges.herokuapp.com/maven-central/com.hierynomus/smbj"]
+image:https://img.shields.io/maven-central/v/com.hierynomus/smbj["Maven Central",link="https://central.sonatype.com/artifact/com.hierynomus/smbj"]
 
 == Getting SMBJ
 
